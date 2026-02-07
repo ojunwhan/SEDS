@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- 앱 이름 -->
+    <string name="app_name">SEDS</string>
+
+    <!-- 접근성 서비스 설명 (설정 화면에 표시됨) -->
+    <string name="accessibility_service_description">
+        SEDS 사회공학 공격 차단 서비스
+    </string>
+
+</resources>

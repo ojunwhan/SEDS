@@ -1,92 +1,104 @@
-package com.seds.app.service
+package com.seds.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 
 class SedsAccessibilityService : AccessibilityService() {
 
-    // ✅ 1) 무조건 무시할 패키지들 (노이즈 주범)
-    private val IGNORE_PACKAGES = setOf(
-        "com.android.systemui",
-        "com.android.settings",
-        "com.google.android.apps.nexuslauncher",
-        "com.android.launcher3",
-        "com.google.android.inputmethod.latin", // Gboard
-        "com.samsung.android.honeyboard"        // Samsung Keyboard (실기기 대비)
-    )
-
-    // ✅ 2) “관심 앱”만 통과 (여기에 은행앱 패키지를 넣는다)
-    //    형님 폰/에뮬에서 실제 패키지명은 다를 수 있으니,
-    //    일단 샘플 넣어두고, 로그로 확인되면 교체/추가하면 됨.
-    private val TARGET_PACKAGES = mutableSetOf(
-        // 예시 (환경마다 다름)
-        "com.kbstar.kbbank",
-        "com.shinhan.sbanking",
-        "com.nh.smart",
-        "com.wooribank.smart",
-        "com.ibk.neobanking"
-    )
-
-    // ✅ 3) 이벤트 노이즈 컷: 필요한 타입만 통과
-    private val ALLOWED_EVENT_TYPES = setOf(
-        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-        AccessibilityEvent.TYPE_VIEW_CLICKED,
-        AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
-        // TYPE_VIEW_SCROLLED(2048)는 지금 단계에서는 노이즈 폭발이라 제외
-    )
-
-    // ✅ 4) 로그 스팸 방지(스로틀)
-    private var lastLogAtMs: Long = 0L
-    private val LOG_THROTTLE_MS = 120L
+    companion object {
+        private const val TAG = "SEDS"
+        private var lastToastAt = 0L
+        private fun canToast(now: Long) = (now - lastToastAt) > 1200
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Log.i(TAG, "SEDS Accessibility Service connected ✅")
-        Toast.makeText(this, "SEDS 연결됨 ✅", Toast.LENGTH_SHORT).show()
 
-        // 디버깅용: 현재 타겟 목록 찍어주기
-        Log.i(TAG, "TARGET_PACKAGES=${TARGET_PACKAGES.joinToString(",")}")
+        // 🔧 삼성 One UI / XML 무시 케이스 대비: serviceInfo 강제 주입
+        val info = AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPES_ALL_MASK
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            notificationTimeout = 0
+
+            flags =
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+        }
+        serviceInfo = info
+
+        // ✅ 서비스 연결 확인
+        Log.i(TAG, "🚀 SEDS Accessibility Service connected ✅")
+        Log.i(TAG, "🚀 Applied ServiceInfo = $serviceInfo")
+
+        Toast.makeText(
+            this,
+            "SEDS 접근성 서비스 연결됨 ✅",
+            Toast.LENGTH_LONG
+        ).show()
+
+        // 🔍 OS가 실제로 접근성 서비스를 '켜졌다고' 인식하는지 확인
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        )
+
+        val accessibilityEnabled = Settings.Secure.getInt(
+            contentResolver,
+            Settings.Secure.ACCESSIBILITY_ENABLED,
+            0
+        )
+
+        Log.i(TAG, "🔍 ACCESSIBILITY_ENABLED = $accessibilityEnabled")
+        Log.i(TAG, "🔍 ENABLED_ACCESSIBILITY_SERVICES = $enabledServices")
+
+        if (enabledServices == null || !enabledServices.contains(packageName)) {
+            Log.e(TAG, "❌ SEDS service NOT found in ENABLED_ACCESSIBILITY_SERVICES")
+        } else {
+            Log.i(TAG, "✅ SEDS service confirmed in ENABLED_ACCESSIBILITY_SERVICES")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        // 1) 이벤트 타입 필터
-        val type = event.eventType
-        if (!ALLOWED_EVENT_TYPES.contains(type)) return
-
-        // 2) 패키지 추출
-        val pkg = event.packageName?.toString() ?: return
-
-        // 3) 노이즈 패키지 컷
-        if (IGNORE_PACKAGES.contains(pkg)) return
-
-        // 4) 타겟 앱만 통과 (핵심)
-        if (!TARGET_PACKAGES.contains(pkg)) return
-
-        // 5) 로그 스팸 방지
-        val now = System.currentTimeMillis()
-        if (now - lastLogAtMs < LOG_THROTTLE_MS) return
-        lastLogAtMs = now
-
-        // 6) 추가 정보
+        val pkg = event.packageName?.toString() ?: "null"
         val cls = event.className?.toString() ?: "null"
-        val text = event.text?.joinToString(" ")?.take(80) ?: ""
-        val desc = event.contentDescription?.toString()?.take(80) ?: ""
+        val type = event.eventType
 
-        Log.d(
-            TAG,
-            "TARGET eventType=$type pkg=$pkg class=$cls text='$text' desc='$desc'"
-        )
+        // 🔴 이벤트 수신 여부 핵심 로그
+        Log.i(TAG, "📡 event type=$type pkg=$pkg cls=$cls")
+
+        // 토스트는 과도 방지
+        val now = System.currentTimeMillis()
+        if (canToast(now)) {
+            lastToastAt = now
+            Toast.makeText(
+                this,
+                "SEDS 감지: $pkg",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        // 🏦 우리은행 전용 강조 로그
+        if (
+            pkg.contains("woori", ignoreCase = true) ||
+            pkg.contains("bank", ignoreCase = true)
+        ) {
+            Log.i(TAG, "🏦 WOORI EVENT HIT ✅ pkg=$pkg cls=$cls type=$type")
+        }
     }
 
     override fun onInterrupt() {
-        Log.w(TAG, "SEDS Accessibility Service interrupted ⚠️")
+        Log.w(TAG, "⚠️ onInterrupt() called")
     }
 
-    companion object {
-        private const val TAG = "SEDS"
+    override fun onDestroy() {
+        super.onDestroy()
+        Log.w(TAG, "🧨 SEDS Accessibility Service destroyed")
     }
 }

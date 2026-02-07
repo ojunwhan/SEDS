@@ -1,104 +1,185 @@
-package com.seds.app
+package com.seds.app.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.provider.Settings
+import android.content.Intent
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import com.seds.app.InterlockActivity
 
 class SedsAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SEDS"
-        private var lastToastAt = 0L
-        private fun canToast(now: Long) = (now - lastToastAt) > 1200
+        private var lastBlockAt = 0L
+
+        // 🏦 은행 패키지
+        private val BANK_PACKAGES = setOf(
+            "com.wooribank.smart",
+            "com.wooribank.smart.npib",  // ← 추가!
+            "com.kbstar.kbbank",
+            "com.shinhan.sbanking",
+            "com.nh.smart",
+            "com.ibk.neobanking"
+        )
+
+        // 🚨 위험 키워드
+        private val DANGER_KEYWORDS = setOf(
+            "송금", "이체", "전송", "보내기", "출금",
+            "transfer", "send", "withdraw"
+        )
+
+        // ⚠️ 확인 키워드
+        private val CONFIRM_KEYWORDS = setOf(
+            "확인", "다음", "계속", "동의", "승인",
+            "confirm", "next", "agree", "approve", "ok"
+        )
     }
+
+    private var isInDangerousScreen = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
 
-        // 🔧 삼성 One UI / XML 무시 케이스 대비: serviceInfo 강제 주입
         val info = AccessibilityServiceInfo().apply {
             eventTypes = AccessibilityEvent.TYPES_ALL_MASK
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
             notificationTimeout = 0
-
-            flags =
-                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                        AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-                        AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
         }
         serviceInfo = info
 
-        // ✅ 서비스 연결 확인
-        Log.i(TAG, "🚀 SEDS Accessibility Service connected ✅")
-        Log.i(TAG, "🚀 Applied ServiceInfo = $serviceInfo")
-
-        Toast.makeText(
-            this,
-            "SEDS 접근성 서비스 연결됨 ✅",
-            Toast.LENGTH_LONG
-        ).show()
-
-        // 🔍 OS가 실제로 접근성 서비스를 '켜졌다고' 인식하는지 확인
-        val enabledServices = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        )
-
-        val accessibilityEnabled = Settings.Secure.getInt(
-            contentResolver,
-            Settings.Secure.ACCESSIBILITY_ENABLED,
-            0
-        )
-
-        Log.i(TAG, "🔍 ACCESSIBILITY_ENABLED = $accessibilityEnabled")
-        Log.i(TAG, "🔍 ENABLED_ACCESSIBILITY_SERVICES = $enabledServices")
-
-        if (enabledServices == null || !enabledServices.contains(packageName)) {
-            Log.e(TAG, "❌ SEDS service NOT found in ENABLED_ACCESSIBILITY_SERVICES")
-        } else {
-            Log.i(TAG, "✅ SEDS service confirmed in ENABLED_ACCESSIBILITY_SERVICES")
-        }
+        Log.i(TAG, "🚀 SEDS v0.4 - Enhanced Debug ✅")
+        Toast.makeText(this, "SEDS v0.4 활성화 ✅", Toast.LENGTH_LONG).show()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        val pkg = event.packageName?.toString() ?: "null"
-        val cls = event.className?.toString() ?: "null"
+        val pkg = event.packageName?.toString() ?: return
         val type = event.eventType
 
-        // 🔴 이벤트 수신 여부 핵심 로그
-        Log.i(TAG, "📡 event type=$type pkg=$pkg cls=$cls")
+        // 우리은행인지 체크
+        val isWoori = pkg.contains("wooribank", ignoreCase = true)
 
-        // 토스트는 과도 방지
-        val now = System.currentTimeMillis()
-        if (canToast(now)) {
-            lastToastAt = now
-            Toast.makeText(
-                this,
-                "SEDS 감지: $pkg",
-                Toast.LENGTH_SHORT
-            ).show()
+        if (isWoori) {
+            Log.w(TAG, "🏦 우리은행 이벤트! pkg=$pkg type=$type")
         }
 
-        // 🏦 우리은행 전용 강조 로그
-        if (
-            pkg.contains("woori", ignoreCase = true) ||
-            pkg.contains("bank", ignoreCase = true)
-        ) {
-            Log.i(TAG, "🏦 WOORI EVENT HIT ✅ pkg=$pkg cls=$cls type=$type")
+        // 은행앱이 아니면 무시
+        if (!BANK_PACKAGES.any { pkg.contains(it) }) {
+            return
+        }
+
+        Log.i(TAG, "✅ 은행앱 감지! pkg=$pkg")
+
+        // 화면 변경 시 스캔
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            Log.i(TAG, "🔍 화면 스캔 시작...")
+            scanScreen()
         }
     }
 
+    private fun scanScreen() {
+        val root = rootInActiveWindow
+
+        if (root == null) {
+            Log.e(TAG, "❌ rootInActiveWindow is null!")
+            return
+        }
+
+        Log.i(TAG, "📱 Root node: ${root.className}")
+
+        val dangerousButtons = mutableListOf<String>()
+        val confirmButtons = mutableListOf<String>()
+
+        scanNode(root, dangerousButtons, confirmButtons, 0)
+        root.recycle()
+
+        Log.i(TAG, "🔍 스캔 결과: 위험=${dangerousButtons.size}, 확인=${confirmButtons.size}")
+
+        if (dangerousButtons.isNotEmpty()) {
+            isInDangerousScreen = true
+            Log.w(TAG, "🚨 위험 화면! 버튼: ${dangerousButtons.take(3).joinToString()}")
+        }
+
+        if (isInDangerousScreen && confirmButtons.isNotEmpty()) {
+            Log.e(TAG, "🚨🚨🚨 차단 발동!")
+            blockNow(confirmButtons.first())
+            isInDangerousScreen = false
+        }
+    }
+
+    private fun scanNode(
+        node: AccessibilityNodeInfo,
+        dangerButtons: MutableList<String>,
+        confirmButtons: MutableList<String>,
+        depth: Int
+    ) {
+        // 깊이 제한 (성능)
+        if (depth > 20) return
+
+        val text = extractText(node).lowercase()
+
+        if (text.isNotEmpty() && depth < 5) {
+            Log.d(TAG, "  ${"  ".repeat(depth)}↳ $text (clickable=${node.isClickable})")
+        }
+
+        if (node.isClickable && text.isNotEmpty()) {
+            if (DANGER_KEYWORDS.any { text.contains(it) }) {
+                dangerButtons.add(text)
+                Log.w(TAG, "⚠️ 위험 버튼 발견: $text")
+            }
+
+            if (CONFIRM_KEYWORDS.any { text.contains(it) }) {
+                confirmButtons.add(text)
+                Log.i(TAG, "ℹ️ 확인 버튼 발견: $text")
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            scanNode(child, dangerButtons, confirmButtons, depth + 1)
+            child.recycle()
+        }
+    }
+
+    private fun extractText(node: AccessibilityNodeInfo): String {
+        val parts = mutableListOf<String>()
+        node.text?.let { parts.add(it.toString()) }
+        node.contentDescription?.let { parts.add(it.toString()) }
+        return parts.joinToString(" ")
+    }
+
+    private fun blockNow(buttonText: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastBlockAt < 2000) return
+        lastBlockAt = now
+
+        Log.e(TAG, "🔴🔴🔴 차단 실행! 버튼: $buttonText")
+
+        val intent = Intent(this, InterlockActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("BUTTON_TEXT", buttonText)
+        }
+        startActivity(intent)
+
+        performGlobalAction(GLOBAL_ACTION_BACK)
+
+        Toast.makeText(this, "🚨 위험 버튼 차단!", Toast.LENGTH_LONG).show()
+    }
+
     override fun onInterrupt() {
-        Log.w(TAG, "⚠️ onInterrupt() called")
+        Log.w(TAG, "⚠️ Service interrupted")
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        Log.w(TAG, "🧨 SEDS Accessibility Service destroyed")
+        Log.w(TAG, "🧨 SEDS destroyed")
     }
 }

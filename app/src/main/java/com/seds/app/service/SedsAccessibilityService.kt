@@ -29,7 +29,7 @@ class SedsAccessibilityService : AccessibilityService() {
         )
 
         private val TRANSFER_KEYWORDS = setOf(
-            "이체",      // 메인 키워드
+            "이체",
             "계좌이체",
             "타행이체",
             "빠른이체",
@@ -75,8 +75,7 @@ class SedsAccessibilityService : AccessibilityService() {
         if (event == null) return
 
         val pkg = event.packageName?.toString() ?: return
-// 🔴 모든 이벤트 로그 (디버그용)
-        Log.d(TAG, "📱 이벤트: pkg=$pkg type=${event.eventType}")
+
         // 은행앱 체크
         val isBankApp = BANK_PACKAGES.any { pkg.contains(it) }
 
@@ -100,7 +99,7 @@ class SedsAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 위험 스캔
+     * 위험 스캔 - 오탐 방지 로직 강화
      */
     private fun scanForRisk() {
         val root = rootInActiveWindow ?: return
@@ -112,35 +111,45 @@ class SedsAccessibilityService : AccessibilityService() {
         scanNode(root, transferKeywords, confirmButtons, inputFields, 0)
         root.recycle()
 
-        // 🔥 "이체" 키워드만 있어도 위험!
+        // 이체 화면 판단
         val isTransferScreen = transferKeywords.isNotEmpty()
         RiskScoreEngine.setTransferScreenState(isTransferScreen)
 
         val state = RiskScoreEngine.getCurrentState()
         val score = RiskScoreEngine.getCurrentScore()
 
-        Log.i(TAG, "🔍 이체키워드: ${transferKeywords.size}, 확인버튼: ${confirmButtons.size}, 입력: ${inputFields.size}")
+        Log.i(TAG, "🔍 스캔 결과 - 이체키워드:${transferKeywords.size} 확인버튼:${confirmButtons.size} 입력:${inputFields.size} 점수:${score} 상태:${state}")
 
+        // 🔥 개선된 차단 로직
         when (state) {
             RiskScoreEngine.RiskState.S0_NORMAL -> {
-                // 정상
+                // 정상 - 아무것도 안 함
             }
 
             RiskScoreEngine.RiskState.S1_MONITORING -> {
-                showToast("⚠️ 이체 화면 진입!")
+                // 감시 - 토스트만
+                if (isTransferScreen) {
+                    showToast("⚠️ 이체 화면 진입")
+                }
             }
 
             RiskScoreEngine.RiskState.S2_SUSPICIOUS -> {
-                showToast("🚨 위험! 이체 진행 중")
-                // S2에서도 확인 버튼 있으면 차단
-                if (confirmButtons.isNotEmpty()) {
-                    blockNow("이체 확인")
+                // 의심 - 경고만, 차단 안 함 (오탐 방지!)
+                if (isTransferScreen) {
+                    showToast("🚨 주의! 통화 중 이체는 위험할 수 있습니다")
                 }
             }
 
             RiskScoreEngine.RiskState.S3_CRITICAL -> {
-                if (confirmButtons.isNotEmpty()) {
-                    blockNow("이체 확인")
+                // 위험 - 조건부 차단
+                // 1. 이체 화면이고
+                // 2. 확인 버튼이 있고
+                // 3. 통화 중일 때만 차단!
+                if (isTransferScreen && confirmButtons.isNotEmpty() && PhoneStateReceiver.isOnCall) {
+                    blockNow("통화 중 이체 시도 차단", score)
+                } else if (isTransferScreen && confirmButtons.isNotEmpty()) {
+                    // 통화 중이 아니면 강한 경고만
+                    showToast("⚠️ 이체 확인 전 다시 한번 생각하세요")
                 }
             }
         }
@@ -169,11 +178,13 @@ class SedsAccessibilityService : AccessibilityService() {
             // 송금 키워드
             if (TRANSFER_KEYWORDS.any { text.contains(it) }) {
                 transferKeywords.add(text)
+                Log.d(TAG, "💰 이체 키워드 발견: $text")
             }
 
             // 확인 버튼
             if (CONFIRM_KEYWORDS.any { text.contains(it) }) {
                 confirmButtons.add(text)
+                Log.d(TAG, "✅ 확인 버튼 발견: $text")
             }
         }
 
@@ -191,29 +202,44 @@ class SedsAccessibilityService : AccessibilityService() {
         return parts.joinToString(" ")
     }
 
-    private fun blockNow(reason: String) {
+    /**
+     * 인터락 발동 - 디바운스 및 로깅 강화
+     */
+    private fun blockNow(reason: String, score: Int) {
         val now = System.currentTimeMillis()
-        if (now - lastBlockAt < 3000) return
+
+        // 3초 디바운스 (너무 자주 발동 방지)
+        if (now - lastBlockAt < 3000) {
+            Log.d(TAG, "⏳ 디바운스: 이전 인터락으로부터 ${now - lastBlockAt}ms")
+            return
+        }
+
         lastBlockAt = now
 
-        Log.e(TAG, "🔴🔴🔴 인터락 발동! 이유: $reason")
+        Log.e(TAG, "🔴🔴🔴 인터락 발동!")
+        Log.e(TAG, "📍 이유: $reason")
+        Log.e(TAG, "📊 위험도: ${score}점")
+        Log.e(TAG, "📞 통화 중: ${PhoneStateReceiver.isOnCall}")
+        Log.e(TAG, "🏦 은행앱: $currentBankPackage")
 
-        // 인터락 화면
+        // 인터락 화면 실행
         val intent = Intent(this, InterlockActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra("BUTTON_TEXT", reason)
-            putExtra("RISK_SCORE", RiskScoreEngine.getCurrentScore())
+            putExtra("RISK_SCORE", score)
+            putExtra("IS_ON_CALL", PhoneStateReceiver.isOnCall)
         }
         startActivity(intent)
 
-        // 뒤로가기
+        // 뒤로가기 (은행 앱에서 나가기)
         performGlobalAction(GLOBAL_ACTION_BACK)
 
-        // TODO: 은행 서버 통지 (다음 단계)
+        // TODO: 은행 서버 통지 (Phase 2)
     }
 
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        Log.i(TAG, "💬 토스트: $message")
     }
 
     override fun onInterrupt() {

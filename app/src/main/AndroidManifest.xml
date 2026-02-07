@@ -34,6 +34,17 @@
             android:exported="false"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
 
+        <!-- 🧪 Test Simulator Activity (NEW!) -->
+        <activity
+            android:name=".TestSimulatorActivity"
+            android:exported="true"
+            android:label="SEDS 테스트 시뮬레이터">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- Accessibility Service -->
         <service
             android:name=".service.SedsAccessibilityService"
@@ -49,7 +60,7 @@
 
         <!-- Phone State Receiver -->
         <receiver
-            android:name=".PhoneStateReceiver"
+            android:name=".core.PhoneStateReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.telephony.action.PHONE_STATE_CHANGED" />

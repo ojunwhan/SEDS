@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:allowBackup="true"
@@ -35,14 +37,11 @@
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
 
         <!-- 🧪 Test Simulator Activity (NEW!) -->
+        <!-- 🧪 Test Simulator Activity -->
         <activity
             android:name=".TestSimulatorActivity"
             android:exported="true"
             android:label="SEDS 테스트 시뮬레이터">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
         </activity>
 
         <!-- Accessibility Service -->

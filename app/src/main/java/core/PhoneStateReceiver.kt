@@ -11,7 +11,7 @@ class PhoneStateReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "SEDS_Phone"
         var isOnCall = false
-            private set
+
     }
 
     override fun onReceive(context: Context?, intent: Intent?) {

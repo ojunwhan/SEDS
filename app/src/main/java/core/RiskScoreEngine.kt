@@ -54,20 +54,13 @@ object RiskScoreEngine {
     private fun recalculate() {
         currentScore = 0
 
-        // 기본 점수
         if (isOnCall) currentScore += 30
-        if (isInBankApp) currentScore += 30
+        if (isInBankApp) currentScore += 20  // 30→20으로 낮춤
         if (isInTransferScreen) currentScore += 50
 
-        // 🔥 위험 조합 보너스
-        // 통화 + 은행앱 조합: +20점 (보이스피싱 고위험 패턴!)
-        if (isOnCall && isInBankApp) {
-            currentScore += 20
-        }
-
-        // 통화 + 은행앱 + 이체화면: 추가 +30점 (극도로 위험!)
+        // 통화 + 은행앱 조합: 이체화면 없으면 보너스 없음
         if (isOnCall && isInBankApp && isInTransferScreen) {
-            currentScore += 30
+            currentScore += 50  // 이체화면까지 있을 때만 보너스
         }
 
         val state = getCurrentState()
@@ -80,7 +73,6 @@ object RiskScoreEngine {
         Log.w(TAG, "💰 이체화면: $isInTransferScreen")
         Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     }
-
     /**
      * 현재 상태 반환 - 임계값 조정
      *

@@ -45,6 +45,8 @@ class SedsAccessibilityService : AccessibilityService() {
             "확인", "다음", "동의", "승인", "이체하기",
             "confirm", "next", "ok"
         )
+
+        private val ACCOUNT_PATTERN = Regex("\\d{3,4}-\\d{2,3}-\\d{4,6}")
     }
 
     private var currentBankPackage: String? = null
@@ -149,17 +151,21 @@ class SedsAccessibilityService : AccessibilityService() {
         val transferKeywords = mutableListOf<String>()
         val confirmButtons = mutableListOf<String>()
         val inputFields = mutableListOf<String>()
+        val editTextCount = intArrayOf(0)
+        val accountNumbers = mutableListOf<String>()
 
-        scanNode(root, transferKeywords, confirmButtons, inputFields, 0)
+        scanNode(root, transferKeywords, confirmButtons, inputFields, editTextCount, accountNumbers, 0)
         root.recycle()
 
-        val isTransferScreen = transferKeywords.size >= 3 || (transferKeywords.size >= 2 && inputFields.isNotEmpty())
+        // 이체화면 판단: 계좌번호 패턴이 화면에 보이면 진짜 이체화면
+        // 메인화면에는 계좌번호 패턴(000-000-000000)이 없음
+        val isTransferScreen = accountNumbers.isNotEmpty() && transferKeywords.isNotEmpty()
         RiskScoreEngine.setTransferScreenState(isTransferScreen)
 
         val state = RiskScoreEngine.getCurrentState()
         val score = RiskScoreEngine.getCurrentScore()
 
-        Log.i(TAG, "🔍 스캔 결과 - 이체키워드:${transferKeywords.size} 확인버튼:${confirmButtons.size} 입력:${inputFields.size} 점수:${score} 상태:${state}")
+        Log.i(TAG, "🔍 스캔 - 이체:${transferKeywords.size} 계좌:${accountNumbers.size} 점수:${score} 상태:${state}")
 
         when (state) {
             RiskScoreEngine.RiskState.S0_NORMAL -> { }
@@ -191,16 +197,27 @@ class SedsAccessibilityService : AccessibilityService() {
         transferKeywords: MutableList<String>,
         confirmButtons: MutableList<String>,
         inputFields: MutableList<String>,
+        editTextCount: IntArray,
+        accountNumbers: MutableList<String>,
         depth: Int
     ) {
         if (depth > 15) return
 
         val text = extractText(node).lowercase()
+        val rawText = extractText(node)
         val className = node.className?.toString() ?: ""
 
-        if (className.contains("EditText") ||
-            text.contains("계좌") ||
-            text.contains("금액")) {
+        // 계좌번호 패턴 감지 (000-000-000000)
+        ACCOUNT_PATTERN.find(rawText)?.let {
+            accountNumbers.add(it.value)
+            Log.d(TAG, "🏦 계좌번호 발견: ${it.value}")
+        }
+
+        // EditText 별도 카운트
+        if (className.contains("EditText")) {
+            editTextCount[0]++
+            inputFields.add("edittext:${text.take(20)}")
+        } else if (text.contains("계좌") || text.contains("금액")) {
             inputFields.add(text.take(20))
         }
 
@@ -218,7 +235,7 @@ class SedsAccessibilityService : AccessibilityService() {
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            scanNode(child, transferKeywords, confirmButtons, inputFields, depth + 1)
+            scanNode(child, transferKeywords, confirmButtons, inputFields, editTextCount, accountNumbers, depth + 1)
             child.recycle()
         }
     }

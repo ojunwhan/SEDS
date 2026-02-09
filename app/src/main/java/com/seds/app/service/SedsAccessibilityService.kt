@@ -14,7 +14,7 @@ import android.widget.Toast
 import com.seds.app.InterlockActivity
 import com.seds.app.core.PhoneStateReceiver
 import com.seds.app.core.RiskScoreEngine
-
+import com.seds.app.core.VoiceAnalyzer
 class SedsAccessibilityService : AccessibilityService() {
 
     companion object {
@@ -108,12 +108,14 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 PhoneStateReceiver.isOnCall = true
                 RiskScoreEngine.setCallState(true)
-                Log.w(TAG, "📞 통화 시작!")
+                VoiceAnalyzer.start(this)
+                Log.w(TAG, "📞 통화 시작! + 🎙️ AI 분석 시작")
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 PhoneStateReceiver.isOnCall = false
                 RiskScoreEngine.setCallState(false)
-                Log.i(TAG, "📞 통화 종료")
+                VoiceAnalyzer.stop()
+                Log.i(TAG, "📞 통화 종료 + 🎙️ AI 분석 종료")
             }
             TelephonyManager.CALL_STATE_RINGING -> {
                 Log.i(TAG, "📞 벨 울림")

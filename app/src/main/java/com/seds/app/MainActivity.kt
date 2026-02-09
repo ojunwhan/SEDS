@@ -50,7 +50,13 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "SEDS 서비스를 켜주세요", Toast.LENGTH_LONG).show()
             }
         })
-
+// 🧪 테스트 시뮬레이터 버튼
+        layout.addView(Button(this).apply {
+            text = "🧪 테스트 시뮬레이터"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, TestSimulatorActivity::class.java))
+            }
+        })
         // 다른 앱 위에 표시 권한 버튼
         layout.addView(Button(this).apply {
             text = "🔲 다른 앱 위에 표시 허용"

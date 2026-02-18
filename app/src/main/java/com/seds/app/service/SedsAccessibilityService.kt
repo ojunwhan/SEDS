@@ -19,7 +19,9 @@ class SedsAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SEDS"
+        private const val TAG_LINK = "SEDS_Link"
         private var lastBlockAt = 0L
+        private var lastLinkBlockAt = 0L
         private var isInterlockActive = false
 
         fun resetInterlockFlag() {
@@ -27,6 +29,7 @@ class SedsAccessibilityService : AccessibilityService() {
             Log.i(TAG, "🔓 인터락 플래그 해제")
         }
 
+        // ──── 은행 앱 ────
         private val BANK_PACKAGES = setOf(
             "com.wooribank.smart",
             "com.wooribank.smart.npib",
@@ -35,6 +38,23 @@ class SedsAccessibilityService : AccessibilityService() {
             "com.nh.smart",
             "com.ibk.neobanking"
         )
+
+        // ──── 브라우저 ────
+        private val BROWSER_PACKAGES = setOf(
+            "com.android.chrome",
+            "com.sec.android.app.sbrowser",
+            "com.naver.whale"
+        )
+
+        // ──── 패키지 인스톨러 (APK 설치) ────
+        private val INSTALLER_PACKAGES = setOf(
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.samsung.android.packageinstaller"
+        )
+
+        // ──── 인앱 브라우저 (현재 비어있음: 카톡은 크롬으로 리다이렉트되므로 제외) ────
+        private val IN_APP_BROWSER_PACKAGES = setOf<String>()
 
         private val TRANSFER_KEYWORDS = setOf(
             "이체", "계좌이체", "타행이체", "빠른이체", "간편이체",
@@ -52,6 +72,41 @@ class SedsAccessibilityService : AccessibilityService() {
     private var currentBankPackage: String? = null
     private var telephonyCallback: Any? = null
 
+    // ──────────────────────────────────────────────
+    // AI 분석 콜백 (VoiceAnalyzer → RiskScoreEngine 연결)
+    // ──────────────────────────────────────────────
+
+    private val analysisCallback = object : VoiceAnalyzer.AnalysisCallback {
+        override fun onResult(result: VoiceAnalyzer.AnalysisResult) {
+            Log.i(TAG, "🤖 AI 분석 결과: ${result.riskLevel} (${result.riskScore}) " +
+                    "ML:${result.mlProbability ?: "N/A"} 가드콜:${result.guardCall} " +
+                    "서버:${result.isFromServer}")
+
+            val additionalScore = when {
+                result.riskScore >= 0.50f -> 40
+                result.riskScore >= 0.25f -> 25
+                result.riskScore >= 0.15f -> 10
+                else -> 0
+            }
+            RiskScoreEngine.setVoiceRiskScore(additionalScore)
+
+            if (result.guardCall && PhoneStateReceiver.isOnCall) {
+                val dangerStr = result.dangerPhrases.take(5).joinToString(", ")
+                Log.e(TAG, "🚨 AI 가드콜 발동! 위험문구: $dangerStr")
+                blockNow(
+                    reason = "AI 피싱 감지: $dangerStr",
+                    score = (result.riskScore * 100).toInt().coerceAtLeast(
+                        RiskScoreEngine.getCurrentScore()
+                    )
+                )
+            }
+        }
+
+        override fun onError(error: String) {
+            Log.w(TAG, "🤖 AI 분석 오류: $error")
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
 
@@ -66,8 +121,8 @@ class SedsAccessibilityService : AccessibilityService() {
 
         registerPhoneStateCallback()
 
-        Log.i(TAG, "🚀 SEDS v1.0 - Decision Interlock Active ✅")
-        Toast.makeText(this, "SEDS 의사결정 인터락 활성화", Toast.LENGTH_LONG).show()
+        Log.i(TAG, "🚀 SEDS v2.1 - AI Server + Decision Interlock + Link Guard Active ✅")
+        Toast.makeText(this, "SEDS 의사결정 인터락 활성화 (AI 서버 + 링크 차단)", Toast.LENGTH_LONG).show()
     }
 
     private fun registerPhoneStateCallback() {
@@ -108,14 +163,14 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 PhoneStateReceiver.isOnCall = true
                 RiskScoreEngine.setCallState(true)
-                VoiceAnalyzer.start(this)
-                Log.w(TAG, "📞 통화 시작! + 🎙️ AI 분석 시작")
+                VoiceAnalyzer.startAnalysis(this, analysisCallback)
+                Log.w(TAG, "📞 통화 시작! + 🤖 AI 분석 시작 (서버 연동)")
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 PhoneStateReceiver.isOnCall = false
                 RiskScoreEngine.setCallState(false)
-                VoiceAnalyzer.stop()
-                Log.i(TAG, "📞 통화 종료 + 🎙️ AI 분석 종료")
+                VoiceAnalyzer.stopAnalysis()
+                Log.i(TAG, "📞 통화 종료 + 🤖 AI 분석 종료")
             }
             TelephonyManager.CALL_STATE_RINGING -> {
                 Log.i(TAG, "📞 벨 울림")
@@ -123,11 +178,35 @@ class SedsAccessibilityService : AccessibilityService() {
         }
     }
 
+    // ══════════════════════════════════════════════
+    //  위험도 레벨 산출 (RiskScoreEngine 상태 → SAFE/WATCH/WARNING/DANGER)
+    // ══════════════════════════════════════════════
+
+    private fun getCurrentRiskLevel(): String {
+        return when (RiskScoreEngine.getCurrentState()) {
+            RiskScoreEngine.RiskState.S0_NORMAL -> "SAFE"
+            RiskScoreEngine.RiskState.S1_MONITORING -> "WATCH"
+            RiskScoreEngine.RiskState.S2_SUSPICIOUS -> "WARNING"
+            RiskScoreEngine.RiskState.S3_CRITICAL -> "DANGER"
+        }
+    }
+
+    // ══════════════════════════════════════════════
+    //  onAccessibilityEvent — 은행앱 + 브라우저/설치 감지
+    // ══════════════════════════════════════════════
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
         val pkg = event.packageName?.toString() ?: return
 
+        // ──── WINDOW_STATE_CHANGED 디버그 로그 ────
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            Log.w(TAG, "🪟 WINDOW_STATE_CHANGED: pkg=$pkg isOnCall=${PhoneStateReceiver.isOnCall} " +
+                    "score=${RiskScoreEngine.getCurrentScore()} state=${RiskScoreEngine.getCurrentState()}")
+        }
+
+        // ──── 1. 은행 앱 감지 (기존 로직 유지) ────
         val isBankApp = BANK_PACKAGES.any { pkg.contains(it) }
 
         if (isBankApp) {
@@ -138,14 +217,168 @@ class SedsAccessibilityService : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
                 scanForRisk()
             }
+            return   // 은행 앱이면 아래 링크 차단 로직 건너뜀
         } else {
+            // ⚠️ 시뮬레이션에서 직접 setBankAppState(true)를 호출한 경우,
+            //    여기서 리셋하면 위험도가 떨어지므로
+            //    실제 은행앱(currentBankPackage)에서 나간 경우에만 리셋
             if (currentBankPackage != null) {
+                Log.w(TAG, "🏦 은행앱 이탈: $currentBankPackage → $pkg (bankApp/transfer 상태 리셋)")
                 RiskScoreEngine.setBankAppState(false)
                 RiskScoreEngine.setTransferScreenState(false)
                 currentBankPackage = null
             }
         }
+
+        // ──── 2. 브라우저/설치 차단 감지 (통화 중일 때만) ────
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            checkLinkAndInstallBlock(pkg)
+        }
     }
+
+    // ══════════════════════════════════════════════
+    //  🔗 통화 중 브라우저/앱 설치 차단 로직
+    // ══════════════════════════════════════════════
+
+    private fun checkLinkAndInstallBlock(pkg: String) {
+        val isOnCall = PhoneStateReceiver.isOnCall
+        val currentScore = RiskScoreEngine.getCurrentScore()
+        val currentState = RiskScoreEngine.getCurrentState()
+        val riskLevel = getCurrentRiskLevel()
+
+        val isBrowser = BROWSER_PACKAGES.any { pkg.contains(it) }
+        val isInstaller = INSTALLER_PACKAGES.any { pkg.contains(it) }
+        val isInAppBrowser = IN_APP_BROWSER_PACKAGES.any { pkg.contains(it) }
+        val isTarget = isBrowser || isInstaller || isInAppBrowser
+
+        // 관심 패키지일 때만 상세 로그 (노이즈 감소)
+        if (isTarget) {
+            Log.w(TAG_LINK, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            Log.w(TAG_LINK, "🔍 blockLinkOrInstallBlock 호출됨")
+            Log.w(TAG_LINK, "  package=$pkg")
+            Log.w(TAG_LINK, "  isOnCall=$isOnCall")
+            Log.w(TAG_LINK, "  score=$currentScore (state=$currentState)")
+            Log.w(TAG_LINK, "  riskLevel=$riskLevel")
+            Log.w(TAG_LINK, "  isBrowser=$isBrowser isInstaller=$isInstaller")
+            Log.w(TAG_LINK, "  isInterlockActive=$isInterlockActive")
+            Log.w(TAG_LINK, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        }
+
+        // 통화 중이 아니면 → 아무것도 안 함
+        if (!isOnCall) {
+            if (isTarget) Log.w(TAG_LINK, "⏭️ 스킵: 통화 중 아님 (isOnCall=false)")
+            return
+        }
+
+        // SAFE → 허용
+        if (riskLevel == "SAFE") {
+            if (isTarget) Log.w(TAG_LINK, "⏭️ 스킵: SAFE 레벨 (score=$currentScore)")
+            return
+        }
+
+        if (!isTarget) return
+
+        // 차단 유형 결정
+        val blockType: String
+        val targetName: String
+
+        when {
+            isInstaller -> {
+                blockType = "INSTALL_BLOCK"
+                targetName = "앱 설치"
+            }
+            isBrowser || isInAppBrowser -> {
+                blockType = "BROWSER_BLOCK"
+                targetName = if (isInAppBrowser) "인앱 브라우저 링크" else "브라우저 링크"
+            }
+            else -> return
+        }
+
+        Log.w(TAG_LINK, "🔗 통화 중 $targetName 감지: $pkg (위험도: $riskLevel)")
+
+        when (riskLevel) {
+            "WATCH" -> {
+                // 경고 팝업 (사용자가 "괜찮아" 누르면 통과)
+                blockLinkOrInstall(
+                    blockType = blockType,
+                    reason = "통화 중 $targetName 접근 경고",
+                    score = RiskScoreEngine.getCurrentScore(),
+                    riskLevel = "WATCH",
+                    targetPackage = pkg
+                )
+            }
+            "WARNING" -> {
+                // 즉시 차단
+                blockLinkOrInstall(
+                    blockType = blockType,
+                    reason = "통화 중 $targetName 차단",
+                    score = RiskScoreEngine.getCurrentScore(),
+                    riskLevel = "WARNING",
+                    targetPackage = pkg
+                )
+            }
+            "DANGER" -> {
+                // 즉시 차단 + 가드콜
+                blockLinkOrInstall(
+                    blockType = blockType,
+                    reason = "통화 중 $targetName 긴급 차단 (가드콜)",
+                    score = RiskScoreEngine.getCurrentScore(),
+                    riskLevel = "DANGER",
+                    targetPackage = pkg
+                )
+            }
+        }
+    }
+
+    /**
+     * 브라우저/설치 차단 인터락 실행
+     */
+    private fun blockLinkOrInstall(
+        blockType: String,
+        reason: String,
+        score: Int,
+        riskLevel: String,
+        targetPackage: String
+    ) {
+        Log.w(TAG_LINK, "🚀 blockLinkOrInstall 호출됨: type=$blockType pkg=$targetPackage " +
+                "isOnCall=${PhoneStateReceiver.isOnCall} risk=$score($riskLevel) " +
+                "interlockActive=$isInterlockActive")
+
+        if (isInterlockActive) {
+            Log.w(TAG_LINK, "⏳ 인터락 이미 활성 중 — 건너뜀 (isInterlockActive=true)")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastLinkBlockAt
+        if (elapsed < 3000) {
+            Log.w(TAG_LINK, "⏳ 디바운스: ${elapsed}ms (3000ms 미만)")
+            return
+        }
+
+        lastLinkBlockAt = now
+        isInterlockActive = true
+
+        Log.e(TAG_LINK, "🔴 링크/설치 인터락 발동!")
+        Log.e(TAG_LINK, "  유형: $blockType")
+        Log.e(TAG_LINK, "  이유: $reason")
+        Log.e(TAG_LINK, " 위험도: $riskLevel ${score}점")
+        Log.e(TAG_LINK, "  대상: $targetPackage")
+
+        val intent = Intent(this, InterlockActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("BUTTON_TEXT", reason)
+            putExtra("RISK_SCORE", score)
+            putExtra("IS_ON_CALL", PhoneStateReceiver.isOnCall)
+            putExtra("BLOCK_TYPE", blockType)
+            putExtra("RISK_LEVEL", riskLevel)
+        }
+        startActivity(intent)
+    }
+
+    // ══════════════════════════════════════════════
+    //  은행 앱 이체 스캔 (기존 로직)
+    // ══════════════════════════════════════════════
 
     private fun scanForRisk() {
         val root = rootInActiveWindow ?: return
@@ -159,8 +392,6 @@ class SedsAccessibilityService : AccessibilityService() {
         scanNode(root, transferKeywords, confirmButtons, inputFields, editTextCount, accountNumbers, 0)
         root.recycle()
 
-        // 이체화면 판단: 계좌번호 패턴이 화면에 보이면 진짜 이체화면
-        // 메인화면에는 계좌번호 패턴(000-000-000000)이 없음
         val isTransferScreen = accountNumbers.isNotEmpty() && transferKeywords.isNotEmpty()
         RiskScoreEngine.setTransferScreenState(isTransferScreen)
 
@@ -209,13 +440,11 @@ class SedsAccessibilityService : AccessibilityService() {
         val rawText = extractText(node)
         val className = node.className?.toString() ?: ""
 
-        // 계좌번호 패턴 감지 (000-000-000000)
         ACCOUNT_PATTERN.find(rawText)?.let {
             accountNumbers.add(it.value)
             Log.d(TAG, "🏦 계좌번호 발견: ${it.value}")
         }
 
-        // EditText 별도 카운트
         if (className.contains("EditText")) {
             editTextCount[0]++
             inputFields.add("edittext:${text.take(20)}")
@@ -249,6 +478,10 @@ class SedsAccessibilityService : AccessibilityService() {
         return parts.joinToString(" ")
     }
 
+    // ══════════════════════════════════════════════
+    //  은행 이체 차단 (기존, BANK_BLOCK 유형)
+    // ══════════════════════════════════════════════
+
     private fun blockNow(reason: String, score: Int) {
         if (isInterlockActive) {
             Log.d(TAG, "⏳ 인터락 이미 활성 중 - 건너뜀")
@@ -276,6 +509,8 @@ class SedsAccessibilityService : AccessibilityService() {
             putExtra("BUTTON_TEXT", reason)
             putExtra("RISK_SCORE", score)
             putExtra("IS_ON_CALL", PhoneStateReceiver.isOnCall)
+            putExtra("BLOCK_TYPE", "BANK_BLOCK")
+            putExtra("RISK_LEVEL", getCurrentRiskLevel())
         }
         startActivity(intent)
     }
@@ -294,6 +529,7 @@ class SedsAccessibilityService : AccessibilityService() {
             val tm = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
             tm.unregisterTelephonyCallback(telephonyCallback as TelephonyCallback)
         }
+        VoiceAnalyzer.stopAnalysis()
         RiskScoreEngine.reset()
         super.onDestroy()
         Log.w(TAG, "🧨 SEDS destroyed")

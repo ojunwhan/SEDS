@@ -128,7 +128,7 @@ class TestSimulatorActivity : ComponentActivity() {
                 runVoiceScenario("원격제어")
             }
 
-            addButton("🎙️ 실시간 마이크 테스트 (10초)", Color.rgb(50, 150, 50)) {
+            addButton("🎙️ 실시간 마이크 테스트 (30초)", Color.rgb(50, 150, 50)) {
                 runLiveMicTest()
             }
 
@@ -335,7 +335,7 @@ class TestSimulatorActivity : ComponentActivity() {
     }
 
     /**
-     * 실시간 마이크 테스트 (10초)
+     * 실시간 마이크 테스트 (30초)
      * 실제 마이크로 음성 캡처 → 키워드 감지 테스트
      */
     private fun runLiveMicTest() {
@@ -343,10 +343,10 @@ class TestSimulatorActivity : ComponentActivity() {
             reset()
             delay(300)
 
-            updateStatus("🎙️ 실시간 마이크 테스트 (10초)")
+            updateStatus("🎙️ 실시간 마이크 테스트 (30초)")
             addLog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
             addLog("🎙️ 실시간 마이크 테스트")
-            addLog("📢 10초간 마이크로 음성을 분석합니다")
+            addLog("📢 30초간 마이크로 음성을 분석합니다")
             addLog("💡 \"검찰\", \"안전계좌\", \"보내겠습니다\" 등을 말해보세요")
             addLog("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
@@ -358,8 +358,8 @@ class TestSimulatorActivity : ComponentActivity() {
             VoiceAnalyzer.disableSimulation()
             VoiceAnalyzer.start(this@TestSimulatorActivity)
 
-            // 10초 동안 1초마다 상태 업데이트
-            for (i in 10 downTo 1) {
+            // 30초 동안 1초마다 상태 업데이트
+            for (i in 30 downTo 1) {
                 delay(1000)
                 val vScore = VoiceAnalyzer.getVoiceRiskScore()
                 val totalScore = RiskScoreEngine.getCurrentScore()

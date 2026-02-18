@@ -47,11 +47,14 @@ object RiskScoreEngine {
     /**
      * 🎙️ 음성 AI 위험점수 반영 (VoiceAnalyzer에서 호출)
      *
-     * @param score 0~40 사이의 추가 점수
+     * @param score 0~70 사이의 추가 점수
+     *   - 음성 누적 300+ → +30
+     *   - 음성 누적 500+ → +50
+     *   - 음성 누적 700+ → +70
      */
     fun setVoiceRiskScore(score: Int) {
         val oldScore = voiceAdditionalScore
-        voiceAdditionalScore = score.coerceIn(0, 40)
+        voiceAdditionalScore = score.coerceIn(0, 70)
         if (oldScore != voiceAdditionalScore) {
             recalculate()
             Log.i(TAG, "🎙️ 음성AI: +$voiceAdditionalScore")

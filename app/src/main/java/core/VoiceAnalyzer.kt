@@ -117,6 +117,25 @@ object VoiceAnalyzer {
     private var mediumRiskCount = 0
     private var complianceStreak = 0
 
+    /** 중복 분석 방지: 누적 텍스트 + 마지막 분석 위치 */
+    private val cumulativeText = StringBuilder()
+    private var lastAnalyzedLength = 0
+
+    /** 부분 인식 중복 방지: 이전 부분 인식 텍스트 저장 */
+    private var lastPartialText = ""
+
+    /** 엔진 전달 최고점 유지 (분석 중 점수가 내려가지 않도록) */
+    private var peakAdditionalScore = 0
+
+    /** 본인확인 경계 트리거: 감지 시 이후 키워드 점수 1.5배 */
+    private val IDENTITY_CHECK_PATTERNS = setOf(
+        "씨 맞으시죠", "본인 맞으신가요", "본인이 맞으신가요",
+        "본인 맞으시죠", "생년월일", "주민번호",
+        "본인 확인", "본인확인", "성함이 어떻게",
+        "이름이 어떻게", "맞으시죠"
+    )
+    private var isAlertMode = false
+
     // ══════════════════════════════════════════════
     //  공개 API
     // ══════════════════════════════════════════════
@@ -196,8 +215,18 @@ object VoiceAnalyzer {
     fun addText(text: String) {
         if (!isListening || text.isBlank()) return
 
-        // 로컬 분석은 즉시 수행
-        analyzeTextLocal(text, isFinal = true)
+        // 누적 텍스트에 추가
+        cumulativeText.append(text).append(" ")
+        val currentLen = cumulativeText.length
+
+        // 새로 추가된 부분만 로컬 분석
+        if (currentLen > lastAnalyzedLength) {
+            val newPortion = cumulativeText.substring(lastAnalyzedLength).trim()
+            lastAnalyzedLength = currentLen
+            if (newPortion.isNotEmpty()) {
+                analyzeTextLocal(newPortion, isFinal = true)
+            }
+        }
 
         // 서버 분석은 디바운스 적용
         debounceJob?.cancel()
@@ -341,14 +370,21 @@ object VoiceAnalyzer {
             if (response != null) {
                 val result = parseStreamResponse(response, startTime)
 
-                // RiskScoreEngine에 AI 점수 반영
-                val additionalScore = when {
-                    result.riskScore >= 0.50f -> 40   // DANGER
-                    result.riskScore >= 0.25f -> 25   // WARNING
-                    result.riskScore >= 0.15f -> 10   // WATCH
-                    else -> 0                         // SAFE
+                // 서버 ML 확률 → voiceRiskScore에 직접 가산
+                val mlProb = result.mlProbability ?: 0f
+                val mlBonus = when {
+                    mlProb >= 0.9f -> 500   // 즉시 WARNING급
+                    mlProb >= 0.7f -> 300
+                    mlProb >= 0.5f -> 100
+                    else -> 0
                 }
-                RiskScoreEngine.setVoiceRiskScore(additionalScore)
+                if (mlBonus > 0) {
+                    voiceRiskScore += mlBonus
+                    Log.e(TAG, "🤖 서버 ML 반영: 확률=${mlProb} → voiceRiskScore +$mlBonus = $voiceRiskScore")
+                }
+
+                // voiceRiskScore 기반으로 RiskScoreEngine에 반영 (최고점 유지)
+                updateRiskScoreLocal()
 
                 // 가드콜 발동 시 콜백
                 CoroutineScope(Dispatchers.Main).launch {
@@ -520,9 +556,8 @@ object VoiceAnalyzer {
 
     fun injectText(text: String) {
         Log.i(TAG, "🧪 주입: \"$text\"")
-        analyzeTextLocal(text, isFinal = true)
 
-        // 서버에도 전송 (비동기)
+        // addText 내부에서 중복 없이 로컬+서버 분석 수행
         addText(text)
 
         onSimulationUpdate?.invoke(
@@ -588,14 +623,29 @@ object VoiceAnalyzer {
             if (recentTexts.size > 20) recentTexts.removeAt(0)
         }
 
+        // ── 본인확인 경계 트리거 체크 ──
+        for (pattern in IDENTITY_CHECK_PATTERNS) {
+            if (lowerText.contains(pattern)) {
+                if (!isAlertMode) {
+                    isAlertMode = true
+                    Log.e(TAG, "⚠️ 경계모드 진입: \"$pattern\" 감지 → 이후 키워드 점수 1.5배")
+                }
+                break
+            }
+        }
+
+        // 경계모드일 때 키워드 점수 1.5배 배율
+        val multiplier = if (isAlertMode) 1.5f else 1.0f
+
         // 고위험 키워드 체크
         var foundHigh = false
         for (keyword in HIGH_RISK_KEYWORDS) {
             if (lowerText.contains(keyword)) {
-                voiceRiskScore += 30
+                val score = (30 * multiplier).toInt()
+                voiceRiskScore += score
                 highRiskCount++
                 foundHigh = true
-                Log.e(TAG, "🔴 고위험 감지: \"$keyword\" in \"$text\" → 점수: $voiceRiskScore")
+                Log.e(TAG, "🔴 고위험 감지: \"$keyword\" in \"$text\" → +$score (x${multiplier}) 점수: $voiceRiskScore")
             }
         }
 
@@ -603,9 +653,10 @@ object VoiceAnalyzer {
         if (!foundHigh) {
             for (keyword in MEDIUM_RISK_KEYWORDS) {
                 if (lowerText.contains(keyword)) {
-                    voiceRiskScore += 15
+                    val score = (15 * multiplier).toInt()
+                    voiceRiskScore += score
                     mediumRiskCount++
-                    Log.w(TAG, "🟡 중위험 감지: \"$keyword\" in \"$text\" → 점수: $voiceRiskScore")
+                    Log.w(TAG, "🟡 중위험 감지: \"$keyword\" in \"$text\" → +$score (x${multiplier}) 점수: $voiceRiskScore")
                 }
             }
         }
@@ -614,8 +665,9 @@ object VoiceAnalyzer {
         if (isComplianceResponse(lowerText)) {
             complianceStreak++
             if (complianceStreak >= 3) {
-                voiceRiskScore += 20
-                Log.e(TAG, "🔴 과도한 순응 감지 (${complianceStreak}회 연속) → 점수: $voiceRiskScore")
+                val score = (20 * multiplier).toInt()
+                voiceRiskScore += score
+                Log.e(TAG, "🔴 과도한 순응 감지 (${complianceStreak}회 연속) → +$score 점수: $voiceRiskScore")
             }
         } else if (lowerText.length > 5) {
             complianceStreak = 0
@@ -659,20 +711,27 @@ object VoiceAnalyzer {
     }
 
     private fun updateRiskScoreLocal() {
-        val additionalScore = when {
-            voiceRiskScore >= 90 -> 40
-            voiceRiskScore >= 60 -> 25
-            voiceRiskScore >= 30 -> 10
+        val calculatedScore = when {
+            voiceRiskScore >= 700 -> 70   // 극고위험 누적
+            voiceRiskScore >= 500 -> 50   // 고위험 누적
+            voiceRiskScore >= 300 -> 30   // 중위험 누적
+            voiceRiskScore >= 150 -> 20   // 경계 누적
+            voiceRiskScore >= 60  -> 10   // 초기 감지
             else -> 0
         }
-        RiskScoreEngine.setVoiceRiskScore(additionalScore)
 
-        if (additionalScore > 0) {
-            Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            Log.w(TAG, "🎙️ 음성 위험점수: $voiceRiskScore → 엔진 반영: +$additionalScore")
-            Log.w(TAG, "📊 고위험:${highRiskCount} 중위험:${mediumRiskCount} 순응:${complianceStreak}연속")
-            Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        // 최고점 유지: 분석 중에는 점수가 내려가지 않음
+        if (calculatedScore > peakAdditionalScore) {
+            peakAdditionalScore = calculatedScore
         }
+
+        Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        Log.w(TAG, "🎙️ 음성 위험점수: $voiceRiskScore → 매핑: +$calculatedScore (최고: +$peakAdditionalScore)")
+        Log.w(TAG, "📊 고위험:${highRiskCount} 중위험:${mediumRiskCount} 순응:${complianceStreak}연속 경계:${isAlertMode}")
+        Log.w(TAG, "📡 setVoiceRiskScore($peakAdditionalScore) 호출")
+        Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+        RiskScoreEngine.setVoiceRiskScore(peakAdditionalScore)
     }
 
     // ══════════════════════════════════════════════
@@ -685,6 +744,11 @@ object VoiceAnalyzer {
         mediumRiskCount = 0
         complianceStreak = 0
         recentTexts.clear()
+        cumulativeText.clear()
+        lastAnalyzedLength = 0
+        lastPartialText = ""
+        peakAdditionalScore = 0
+        isAlertMode = false
     }
 
     private fun createRecognizerAndListen() {
@@ -745,14 +809,25 @@ object VoiceAnalyzer {
                     Log.i(TAG, "🗣️ 인식 결과: \"$text\"")
                     addText(text)
                 }
+                lastPartialText = ""  // 최종 확정 → 부분인식 리셋
                 if (isListening) restartListening()
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 val texts = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = texts?.firstOrNull() ?: ""
                 if (text.isNotEmpty()) {
-                    Log.d(TAG, "🗣️ 부분 인식: \"$text\"")
-                    analyzeTextLocal(text, isFinal = false)
+                    // 이전 부분인식 텍스트를 빼서 새로 추가된 부분만 분석
+                    val newPortion = if (text.startsWith(lastPartialText)) {
+                        text.substring(lastPartialText.length).trim()
+                    } else {
+                        text  // 완전히 새로운 인식이면 전체 사용
+                    }
+                    lastPartialText = text
+
+                    if (newPortion.isNotEmpty()) {
+                        Log.d(TAG, "🗣️ 부분 인식(신규): \"$newPortion\" (전체: \"$text\")")
+                        analyzeTextLocal(newPortion, isFinal = false)
+                    }
                 }
             }
             override fun onEvent(eventType: Int, params: Bundle?) {}

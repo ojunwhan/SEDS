@@ -29,8 +29,7 @@ class SedsAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "SEDS"
         private const val TAG_LINK = "SEDS_Link"
-        private const val CALL_COOLDOWN_MS = 120_000L
-        private const val VOIP_ACTIVITY_WINDOW_MS = 120_000L
+        private const val SAME_PACKAGE_REBLOCK_GUARD_MS = 60_000L
         private var lastBlockAt = 0L
         private var lastLinkBlockAt = 0L
         private var isInterlockActive = false
@@ -47,7 +46,10 @@ class SedsAccessibilityService : AccessibilityService() {
             "com.wooribank.smart.npib",
             "com.kbstar.kbbank",
             "com.shinhan.sbanking",
+            "com.hanabank.ebk.channel.android.hanabank",
             "com.hanabank.ebk.channel.android.hananbank",
+            "com.hanabank.ebk.channel.android",
+            "com.kebhana.hanapush",
             "nh.smart.banking",
             "com.nh.smart",
             "com.ibk.android.ionebank",
@@ -56,8 +58,12 @@ class SedsAccessibilityService : AccessibilityService() {
 
             // 인터넷은행/핀테크
             "viva.republica.toss",
+            "viva.republica.tossapp",
             "com.kakaobank.channel",
+            "com.kakaobank.channel.dev",
             "com.kbankwith",
+            "com.kbankwith.smartbank",
+            "com.kbankwith.kbankapp",
             "com.kakaopay.app",
             "com.naverfin.payapp",
             "com.nhnent.payapp",
@@ -98,6 +104,8 @@ class SedsAccessibilityService : AccessibilityService() {
             "com.nhcard.nhmembers",
             "kr.co.bccard.vp"
         )
+        // 우선 보장 대상 앱(요청: 토스/케이뱅크/카카오뱅크 + 하나은행)
+        private val PRIORITY_BANK_KEYWORDS = setOf("toss", "kbank", "kakaobank", "hanabank")
 
         // ──── 브라우저 ────
         private val BROWSER_PACKAGES = mutableSetOf(
@@ -185,8 +193,8 @@ class SedsAccessibilityService : AccessibilityService() {
 
     private var currentBankPackage: String? = null
     private var telephonyCallback: Any? = null
-    private var callCooldownUntilMs: Long = 0L
-    private var lastVoipActivityMs: Long = 0L
+    private var lastBlockedBankPackage: String? = null
+    private var lastBlockedBankAtMs: Long = 0L
 
     // ──── 서버 연동 (v2 API + AudioRecorder) ────
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -210,7 +218,7 @@ class SedsAccessibilityService : AccessibilityService() {
             }
             RiskScoreEngine.setVoiceRiskScore(additionalScore)
 
-            if (result.guardCall && PhoneStateReceiver.isOnCall) {
+            if (result.guardCall && PhoneStateReceiver.isOnCall && currentBankPackage != null) {
                 val dangerStr = result.dangerPhrases.take(5).joinToString(", ")
                 Log.e(TAG, "🚨 AI 가드콜 발동! 위험문구: $dangerStr")
                 blockNow(
@@ -297,7 +305,9 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 PhoneStateReceiver.isOnCall = true
                 RiskScoreEngine.setCallState(true)
-                callCooldownUntilMs = 0L
+                currentBankPackage = null
+                RiskScoreEngine.setBankAppState(false)
+                RiskScoreEngine.setTransferScreenState(false)
                 VoiceAnalyzer.startAnalysis(this, analysisCallback)
                 audioRecorder?.startRecording()
                 Log.w(TAG, "📞 통화 시작! + 🤖 AI 분석 시작 (서버 연동) + 🎙️ 음성 녹음 시작")
@@ -305,10 +315,12 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_IDLE -> {
                 PhoneStateReceiver.isOnCall = false
                 RiskScoreEngine.setCallState(false)
-                callCooldownUntilMs = System.currentTimeMillis() + CALL_COOLDOWN_MS
+                currentBankPackage = null
+                RiskScoreEngine.setBankAppState(false)
+                RiskScoreEngine.setTransferScreenState(false)
                 VoiceAnalyzer.stopAnalysis()
                 stopAudioRecorder()
-                Log.i(TAG, "📞 통화 종료 + 쿨다운 감시 ${CALL_COOLDOWN_MS / 1000}s + 🤖 AI 분석 종료 + 🎙️ 음성 녹음 중지")
+                Log.i(TAG, "🤖 AI 분석 종료 + 🎙️ 음성 녹음 중지")
             }
             TelephonyManager.CALL_STATE_RINGING -> {
                 Log.i(TAG, "📞 벨 울림")
@@ -338,11 +350,6 @@ class SedsAccessibilityService : AccessibilityService() {
 
         val pkg = event.packageName?.toString() ?: return
 
-        // VoIP 패키지라도 실제 통화/미팅 화면일 때만 통화 유사 상태로 반영 (오탐 완화)
-        if (isVoipCallScreen(event, pkg)) {
-            lastVoipActivityMs = System.currentTimeMillis()
-        }
-
         // ──── WINDOW_STATE_CHANGED 디버그 로그 ────
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             Log.w(TAG, "🪟 WINDOW_STATE_CHANGED: pkg=$pkg isOnCall=${PhoneStateReceiver.isOnCall} " +
@@ -353,14 +360,18 @@ class SedsAccessibilityService : AccessibilityService() {
         }
 
         // ──── 1. 은행 앱 감지 (기존 로직 유지) ────
-        val isBankApp = BANK_PACKAGES.any { pkg.contains(it) }
+        val isBankApp = isKnownBankPackage(pkg)
 
         if (isBankApp) {
             currentBankPackage = pkg
             RiskScoreEngine.setBankAppState(true)
 
-            // 1순위 정책: 통화/쿨다운/VoIP 상태 + 금융앱 진입 즉시 인터락 (AI 비의존)
-            if (isCallLikeActive()) {
+            // 1순위 정책: 실제 통화 상태 + 금융앱 진입 즉시 인터락 (AI 비의존)
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                shouldTriggerInterlock(pkg) &&
+                PhoneStateReceiver.isOnCall &&
+                shouldBlockBankPackage(pkg)
+            ) {
                 val score = maxOf(RiskScoreEngine.getCurrentScore(), 110)
                 Log.e(TAG, "🚨 통화유사 상태 + 금융앱 진입 즉시 차단: $pkg (score=$score)")
                 blockNow("통화 중 금융앱 진입 차단", score)
@@ -390,12 +401,31 @@ class SedsAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isKnownBankPackage(pkg: String): Boolean {
+        val normalizedPkg = pkg.lowercase()
+
+        // 1) 등록된 패키지 정확/접두 매칭
+        val exactOrPrefixMatch = BANK_PACKAGES.any { candidate ->
+            val c = candidate.lowercase()
+            normalizedPkg == c || normalizedPkg.startsWith("$c.") || normalizedPkg.contains(c)
+        }
+        if (exactOrPrefixMatch) return true
+
+        // 2) 우선보장 대상 앱 키워드 보강 매칭
+        val keywordMatch = PRIORITY_BANK_KEYWORDS.any { keyword -> normalizedPkg.contains(keyword) }
+        if (keywordMatch) {
+            Log.w(TAG, "🏦 은행앱 키워드 매칭 보강 감지: pkg=$pkg")
+            return true
+        }
+        return false
+    }
+
     // ══════════════════════════════════════════════
     //  🔗 통화 중 브라우저/앱 설치 차단 로직
     // ══════════════════════════════════════════════
 
     private fun checkLinkAndInstallBlock(pkg: String) {
-        val isOnCall = isCallLikeActive()
+        val isOnCall = PhoneStateReceiver.isOnCall
         val currentScore = RiskScoreEngine.getCurrentScore()
         val currentState = RiskScoreEngine.getCurrentState()
         val riskLevel = getCurrentRiskLevel()
@@ -479,25 +509,31 @@ class SedsAccessibilityService : AccessibilityService() {
     }
 
     private fun isCallLikeActive(): Boolean {
-        val now = System.currentTimeMillis()
-        val cooldown = now < callCooldownUntilMs
-        val voipLike = (now - lastVoipActivityMs) <= VOIP_ACTIVITY_WINDOW_MS
-        return PhoneStateReceiver.isOnCall || cooldown || voipLike
+        return PhoneStateReceiver.isOnCall
     }
 
-    private fun isVoipCallScreen(event: AccessibilityEvent, pkg: String): Boolean {
-        if (!VOIP_PACKAGES.any { pkg.contains(it) }) return false
-        val className = event.className?.toString()?.lowercase() ?: ""
-        val text = event.text?.joinToString(" ")?.lowercase() ?: ""
-        val hints = listOf(
-            "call", "voice", "video", "meeting", "meet",
-            "통화", "음성통화", "영상통화", "전화", "미팅"
-        )
-        return hints.any { className.contains(it) || text.contains(it) }
+    private fun shouldTriggerInterlock(pkg: String): Boolean {
+        if (pkg.startsWith(packageName)) return false
+        return true
+    }
+
+    private fun shouldBlockBankPackage(pkg: String): Boolean {
+        val now = System.currentTimeMillis()
+        val samePkg = (lastBlockedBankPackage == pkg)
+        val withinGuard = (now - lastBlockedBankAtMs) < SAME_PACKAGE_REBLOCK_GUARD_MS
+        if (samePkg && withinGuard) {
+            Log.w(TAG, "⏳ 동일 금융앱 재차단 방지: $pkg (${(SAME_PACKAGE_REBLOCK_GUARD_MS - (now - lastBlockedBankAtMs)) / 1000}s 남음)")
+            return false
+        }
+        lastBlockedBankPackage = pkg
+        lastBlockedBankAtMs = now
+        return true
     }
 
     private fun checkHarmfulBehaviorBlock(pkg: String, event: AccessibilityEvent): Boolean {
-        if (!isCallLikeActive()) return false
+        if (!PhoneStateReceiver.isOnCall) return false
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return false
+        if (!shouldTriggerInterlock(pkg)) return false
 
         val className = event.className?.toString()?.lowercase() ?: ""
         val text = event.text?.joinToString(" ")?.lowercase() ?: ""

@@ -13,8 +13,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.seds.app.core.PhoneStateReceiver
-import com.seds.app.core.RiskScoreEngine
 import com.seds.app.service.SedsAccessibilityService
 
 class MainActivity : Activity() {
@@ -61,30 +59,12 @@ class MainActivity : Activity() {
             }
         })
 
-        // 통화 시뮬레이터 토글 (실전화 없이 인터락 테스트)
-        layout.addView(Button(this).apply {
-            text = "🧪 통화 시뮬 ON/OFF"
-            setOnClickListener {
-                val next = !PhoneStateReceiver.isOnCall
-                PhoneStateReceiver.isOnCall = next
-                RiskScoreEngine.setCallState(next)
-                Toast.makeText(
-                    this@MainActivity,
-                    if (next) "통화 시뮬 ON (은행앱 열면 즉시 차단)" else "통화 시뮬 OFF",
-                    Toast.LENGTH_SHORT
-                ).show()
-                updateStatus()
-            }
-        })
-
         // 오탐 시 빠른 해제 버튼
         layout.addView(Button(this).apply {
             text = "🔓 인터락/위험도 빠른 해제"
             setOnClickListener {
-                PhoneStateReceiver.isOnCall = false
-                RiskScoreEngine.reset()
                 SedsAccessibilityService.resetInterlockFlag()
-                Toast.makeText(this@MainActivity, "인터락/위험도 해제 완료", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "인터락 해제 완료", Toast.LENGTH_SHORT).show()
                 updateStatus()
             }
         })
@@ -151,7 +131,6 @@ class MainActivity : Activity() {
             📞 전화 권한: ${if (phoneOk) "✅ 허용" else "❌ 필요"}
             ♿ 접근성 서비스: ${if (accessOk) "✅ 활성화" else "❌ 필요"}
             🔲 오버레이 권한: ${if (overlayOk) "✅ 허용" else "❌ 필요"}
-            🧪 통화 시뮬: ${if (PhoneStateReceiver.isOnCall) "✅ ON" else "OFF"}
             
             ${if (phoneOk && accessOk && overlayOk) "🟢 SEDS 준비 완료!" else "🔴 위 권한을 모두 허용해주세요"}
         """.trimIndent()

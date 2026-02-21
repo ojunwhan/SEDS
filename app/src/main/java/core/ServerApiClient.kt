@@ -31,6 +31,7 @@ object ServerApiClient {
     private const val EP_ANALYZE_VOICE = "/api/v2/analyze_voice"
     private const val EP_ANALYZE_TEXT  = "/api/v2/analyze_text"
     private const val EP_HEALTH        = "/api/v2/health"
+    private const val EP_POLICY_PACKAGES = "/api/v2/policy_packages"
 
     // ── 타임아웃 ──────────────────────────────────────────
     private const val CONNECT_TIMEOUT_MS = 15_000
@@ -45,6 +46,18 @@ object ServerApiClient {
         val success: Boolean,
         val data: JSONObject? = null,
         val errorMessage: String? = null
+    )
+
+    data class PackagePolicy(
+        val bankPackages: Set<String> = emptySet(),
+        val browserPackages: Set<String> = emptySet(),
+        val installerPackages: Set<String> = emptySet(),
+        val inAppBrowserPackages: Set<String> = emptySet(),
+        val remoteControlPackages: Set<String> = emptySet(),
+        val cameraPackages: Set<String> = emptySet(),
+        val settingsPackages: Set<String> = emptySet(),
+        val mirroringPackages: Set<String> = emptySet(),
+        val voipPackages: Set<String> = emptySet(),
     )
 
     // ═══════════════════════════════════════════════════════
@@ -203,6 +216,61 @@ object ServerApiClient {
                 success = false,
                 errorMessage = "상태 확인 실패: ${e.message}"
             )
+        }
+    }
+
+    /**
+     * 서버 정책 패키지 목록 가져오기 (실패 시 null)
+     *
+     * 서버가 엔드포인트를 제공하지 않으면 조용히 null 반환하여
+     * 앱 기본 내장 룰(오프라인 룰)로 동작한다.
+     */
+    suspend fun fetchDynamicPackagePolicy(): PackagePolicy? = withContext(Dispatchers.IO) {
+        try {
+            val url = URL("${BASE_URL}${EP_POLICY_PACKAGES}")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            conn.requestMethod = "GET"
+
+            val result = parseResponse(conn)
+            if (!result.success || result.data == null) return@withContext null
+
+            fun parseSet(json: JSONObject, key: String): Set<String> {
+                if (!json.has(key)) return emptySet()
+                val arr = json.optJSONArray(key) ?: return emptySet()
+                val out = mutableSetOf<String>()
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) out.add(s)
+                }
+                return out
+            }
+
+            val root = result.data
+            // 서버가 { ... } 또는 { "policy": { ... } } 두 형태를 모두 허용
+            val policy = if (root.has("policy")) root.optJSONObject("policy") ?: root else root
+
+            val parsed = PackagePolicy(
+                bankPackages = parseSet(policy, "bank_packages"),
+                browserPackages = parseSet(policy, "browser_packages"),
+                installerPackages = parseSet(policy, "installer_packages"),
+                inAppBrowserPackages = parseSet(policy, "in_app_browser_packages"),
+                remoteControlPackages = parseSet(policy, "remote_control_packages"),
+                cameraPackages = parseSet(policy, "camera_packages"),
+                settingsPackages = parseSet(policy, "settings_packages"),
+                mirroringPackages = parseSet(policy, "mirroring_packages"),
+                voipPackages = parseSet(policy, "voip_packages"),
+            )
+
+            Log.i(
+                TAG,
+                "동적 정책 로드: bank=${parsed.bankPackages.size}, remote=${parsed.remoteControlPackages.size}, voip=${parsed.voipPackages.size}"
+            )
+            parsed
+        } catch (e: Exception) {
+            Log.w(TAG, "동적 정책 로드 실패(기본 룰 사용): ${e.message}")
+            null
         }
     }
 

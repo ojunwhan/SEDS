@@ -8,10 +8,9 @@ object RiskScoreEngine {
     /**
      * 위험 상태 정의
      *
-     * S0: 0-60점   - 정상 (일반 은행 앱 사용)
-     * S1: 61-80점  - 감시 (이체 화면 진입)
-     * S2: 81-100점 - 의심 (통화 중 이체 시도)
-     * S3: 101+점   - 위험 (통화 중 + 은행 + 이체 + AI감지)
+     * 정책:
+     * - 통화 중 + 은행앱 진입은 AI 없이도 즉시 인터락 대상(S3)
+     * - 이체화면/AI 점수는 보조 지표
      */
     enum class RiskState {
         S0_NORMAL,      // 0-60
@@ -95,21 +94,19 @@ object RiskScoreEngine {
      * 위험도 재계산
      *
      * 핵심 원칙:
-     * 1. 통화 없이 은행 앱만 = 정상 (20점, S0)
-     * 2. 통화 + 은행 = 감시 (50점, S0~S1)
-     * 3. 통화 + 은행 + 이체 = 위험 (150점, S3) → 차단!
-     * 4. AI가 피싱 감지하면 점수 추가 → 더 빨리 차단
+     * 1) 통화 + 은행앱 = 즉시 인터락 대상
+     * 2) AI 음성 점수는 보조
      */
     private fun recalculate() {
         currentScore = 0
 
         if (isOnCall) currentScore += 30
-        if (isInBankApp) currentScore += 20
+        if (isInBankApp) currentScore += 30
         if (isInTransferScreen) currentScore += 50
 
-        // 통화 + 은행 + 이체 조합 보너스
-        if (isOnCall && isInBankApp && isInTransferScreen) {
-            currentScore += 50
+        // 통화 + 은행앱이면 즉시 인터락 수준으로 올림 (AI 비의존)
+        if (isOnCall && isInBankApp) {
+            currentScore += 80
         }
 
         // 🎙️ 음성 AI 점수 추가
@@ -128,6 +125,7 @@ object RiskScoreEngine {
         Log.w(TAG, "💰 이체화면: $isInTransferScreen")
         Log.w(TAG, "🎙️ 음성AI: +$voiceAdditionalScore")
         Log.w(TAG, "🤖 서버BERT: +$serverBertScore")
+        Log.w(TAG, "🚨 즉시인터락조건(통화+은행): ${isOnCall && isInBankApp}")
         Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     }
 

@@ -29,6 +29,8 @@ class SedsAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "SEDS"
         private const val TAG_LINK = "SEDS_Link"
+        private const val CALL_COOLDOWN_MS = 120_000L
+        private const val VOIP_ACTIVITY_WINDOW_MS = 120_000L
         private var lastBlockAt = 0L
         private var lastLinkBlockAt = 0L
         private var isInterlockActive = false
@@ -39,31 +41,134 @@ class SedsAccessibilityService : AccessibilityService() {
         }
 
         // ──── 은행 앱 ────
-        private val BANK_PACKAGES = setOf(
+        private val BANK_PACKAGES = mutableSetOf(
+            // 시중은행
             "com.wooribank.smart",
             "com.wooribank.smart.npib",
             "com.kbstar.kbbank",
             "com.shinhan.sbanking",
+            "com.hanabank.ebk.channel.android.hananbank",
+            "nh.smart.banking",
             "com.nh.smart",
-            "com.ibk.neobanking"
+            "com.ibk.android.ionebank",
+            "com.ibk.neobanking",
+            "com.scbank.ma30",
+
+            // 인터넷은행/핀테크
+            "viva.republica.toss",
+            "com.kakaobank.channel",
+            "com.kbankwith",
+            "com.kakaopay.app",
+            "com.naverfin.payapp",
+            "com.nhnent.payapp",
+            "com.tosspayments.android",
+
+            // 지방은행
+            "com.bnkbusanbank.bbanking",
+            "com.bnkkyongnambank.banking",
+            "com.dgb.android",
+            "com.kjbank.android",
+            "com.jeonbukbank.banking",
+            "com.jejubank.android",
+
+            // 저축은행
+            "com.sbi.android",
+            "com.oksavingsbank.app",
+            "com.pepper.banking",
+            "com.welcomebank.android",
+
+            // 증권/투자
+            "com.samsung.android.mstock",
+            "com.kiwoom.heroes",
+            "com.nhinvest.nhsmartgo",
+            "kr.co.truefriend",
+            "com.miraeasset.trade",
+            "com.kbsec.mable",
+            "com.daishinsec.cybos",
+            "com.shinhaninvest.neo",
+
+            // 카드
+            "kr.co.samsungcard.mpocket",
+            "com.hyundaicard.appcard",
+            "com.kbcard.kbkookmincard",
+            "com.shcard.smartpay",
+            "com.lotte.lcard",
+            "com.hanaskcard.rocomo.potal",
+            "com.wooricard.smartapp",
+            "com.nhcard.nhmembers",
+            "kr.co.bccard.vp"
         )
 
         // ──── 브라우저 ────
-        private val BROWSER_PACKAGES = setOf(
+        private val BROWSER_PACKAGES = mutableSetOf(
             "com.android.chrome",
             "com.sec.android.app.sbrowser",
-            "com.naver.whale"
+            "com.naver.whale",
+            "com.microsoft.emmx",
+            "org.mozilla.firefox",
+            "com.opera.browser",
+            "com.android.browser"
         )
 
         // ──── 패키지 인스톨러 (APK 설치) ────
-        private val INSTALLER_PACKAGES = setOf(
+        private val INSTALLER_PACKAGES = mutableSetOf(
             "com.android.packageinstaller",
             "com.google.android.packageinstaller",
             "com.samsung.android.packageinstaller"
         )
 
-        // ──── 인앱 브라우저 (현재 비어있음: 카톡은 크롬으로 리다이렉트되므로 제외) ────
-        private val IN_APP_BROWSER_PACKAGES = setOf<String>()
+        // ──── 인앱 브라우저/메신저 ────
+        private val IN_APP_BROWSER_PACKAGES = mutableSetOf(
+            "com.kakao.talk",
+            "org.telegram.messenger",
+            "jp.naver.line.android",
+            "com.facebook.orca",
+            "com.instagram.android"
+        )
+
+        // ──── 원격제어 ────
+        private val REMOTE_CONTROL_PACKAGES = mutableSetOf(
+            "com.teamviewer.teamviewer.market.mobile",
+            "com.anydesk.anydeskandroid",
+            "com.splashtop.remote.pad.v2",
+            "com.parallels.access",
+            "com.rustdesk.rustdesk"
+        )
+
+        // ──── 카메라 ────
+        private val CAMERA_PACKAGES = mutableSetOf(
+            "com.sec.android.app.camera",
+            "com.android.camera2",
+            "com.google.android.GoogleCamera"
+        )
+
+        // ──── 설정 ────
+        private val SETTINGS_PACKAGES = mutableSetOf(
+            "com.android.settings"
+        )
+
+        // ──── 화면공유/미러링 ────
+        private val MIRRORING_PACKAGES = mutableSetOf(
+            "us.zoom.videomeetings",
+            "com.google.android.apps.meetings",
+            "com.microsoft.teams",
+            "com.cisco.webex.meetings",
+            "com.samsung.android.smartmirroring",
+            "com.google.android.apps.tachyon"
+        )
+
+        // ──── VoIP 통화 채널 ────
+        private val VOIP_PACKAGES = mutableSetOf(
+            "com.kakao.talk",
+            "org.telegram.messenger",
+            "jp.naver.line.android",
+            "com.whatsapp",
+            "com.facebook.orca",
+            "us.zoom.videomeetings",
+            "com.google.android.apps.meetings",
+            "com.microsoft.teams",
+            "com.skype.raider"
+        )
 
         private val TRANSFER_KEYWORDS = setOf(
             "이체", "계좌이체", "타행이체", "빠른이체", "간편이체",
@@ -80,6 +185,8 @@ class SedsAccessibilityService : AccessibilityService() {
 
     private var currentBankPackage: String? = null
     private var telephonyCallback: Any? = null
+    private var callCooldownUntilMs: Long = 0L
+    private var lastVoipActivityMs: Long = 0L
 
     // ──── 서버 연동 (v2 API + AudioRecorder) ────
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -143,6 +250,9 @@ class SedsAccessibilityService : AccessibilityService() {
             } else {
                 Log.w(TAG, "⚠️ BERT v2 서버 연결 실패: ${health.errorMessage} → 로컬 분석만 동작")
             }
+
+            // 패키지 목록 동적 업데이트 (실패 시 기본 룰 유지)
+            refreshDynamicPackagePolicy()
         }
 
         Log.i(TAG, "🚀 SEDS v2.1 - AI Server + Decision Interlock + Link Guard Active ✅")
@@ -187,6 +297,7 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 PhoneStateReceiver.isOnCall = true
                 RiskScoreEngine.setCallState(true)
+                callCooldownUntilMs = 0L
                 VoiceAnalyzer.startAnalysis(this, analysisCallback)
                 audioRecorder?.startRecording()
                 Log.w(TAG, "📞 통화 시작! + 🤖 AI 분석 시작 (서버 연동) + 🎙️ 음성 녹음 시작")
@@ -194,9 +305,10 @@ class SedsAccessibilityService : AccessibilityService() {
             TelephonyManager.CALL_STATE_IDLE -> {
                 PhoneStateReceiver.isOnCall = false
                 RiskScoreEngine.setCallState(false)
+                callCooldownUntilMs = System.currentTimeMillis() + CALL_COOLDOWN_MS
                 VoiceAnalyzer.stopAnalysis()
                 stopAudioRecorder()
-                Log.i(TAG, "📞 통화 종료 + 🤖 AI 분석 종료 + 🎙️ 음성 녹음 중지")
+                Log.i(TAG, "📞 통화 종료 + 쿨다운 감시 ${CALL_COOLDOWN_MS / 1000}s + 🤖 AI 분석 종료 + 🎙️ 음성 녹음 중지")
             }
             TelephonyManager.CALL_STATE_RINGING -> {
                 Log.i(TAG, "📞 벨 울림")
@@ -226,10 +338,18 @@ class SedsAccessibilityService : AccessibilityService() {
 
         val pkg = event.packageName?.toString() ?: return
 
+        // VoIP 패키지라도 실제 통화/미팅 화면일 때만 통화 유사 상태로 반영 (오탐 완화)
+        if (isVoipCallScreen(event, pkg)) {
+            lastVoipActivityMs = System.currentTimeMillis()
+        }
+
         // ──── WINDOW_STATE_CHANGED 디버그 로그 ────
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             Log.w(TAG, "🪟 WINDOW_STATE_CHANGED: pkg=$pkg isOnCall=${PhoneStateReceiver.isOnCall} " +
-                    "score=${RiskScoreEngine.getCurrentScore()} state=${RiskScoreEngine.getCurrentState()}")
+                    "callLike=${isCallLikeActive()} score=${RiskScoreEngine.getCurrentScore()} state=${RiskScoreEngine.getCurrentState()}")
+
+            // 7가지 유해행위 즉시 차단 (통화/쿨다운/VoIP 상태)
+            if (checkHarmfulBehaviorBlock(pkg, event)) return
         }
 
         // ──── 1. 은행 앱 감지 (기존 로직 유지) ────
@@ -238,6 +358,14 @@ class SedsAccessibilityService : AccessibilityService() {
         if (isBankApp) {
             currentBankPackage = pkg
             RiskScoreEngine.setBankAppState(true)
+
+            // 1순위 정책: 통화/쿨다운/VoIP 상태 + 금융앱 진입 즉시 인터락 (AI 비의존)
+            if (isCallLikeActive()) {
+                val score = maxOf(RiskScoreEngine.getCurrentScore(), 110)
+                Log.e(TAG, "🚨 통화유사 상태 + 금융앱 진입 즉시 차단: $pkg (score=$score)")
+                blockNow("통화 중 금융앱 진입 차단", score)
+                return
+            }
 
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
@@ -267,7 +395,7 @@ class SedsAccessibilityService : AccessibilityService() {
     // ══════════════════════════════════════════════
 
     private fun checkLinkAndInstallBlock(pkg: String) {
-        val isOnCall = PhoneStateReceiver.isOnCall
+        val isOnCall = isCallLikeActive()
         val currentScore = RiskScoreEngine.getCurrentScore()
         val currentState = RiskScoreEngine.getCurrentState()
         val riskLevel = getCurrentRiskLevel()
@@ -296,12 +424,6 @@ class SedsAccessibilityService : AccessibilityService() {
             return
         }
 
-        // SAFE → 허용
-        if (riskLevel == "SAFE") {
-            if (isTarget) Log.w(TAG_LINK, "⏭️ 스킵: SAFE 레벨 (score=$currentScore)")
-            return
-        }
-
         if (!isTarget) return
 
         // 차단 유형 결정
@@ -324,12 +446,12 @@ class SedsAccessibilityService : AccessibilityService() {
 
         when (riskLevel) {
             "WATCH" -> {
-                // 경고 팝업 (사용자가 "괜찮아" 누르면 통과)
+                // 통화유사 상태에서는 최소 WARNING으로 격상
                 blockLinkOrInstall(
                     blockType = blockType,
-                    reason = "통화 중 $targetName 접근 경고",
-                    score = RiskScoreEngine.getCurrentScore(),
-                    riskLevel = "WATCH",
+                    reason = "통화/쿨다운 중 $targetName 차단",
+                    score = maxOf(RiskScoreEngine.getCurrentScore(), 90),
+                    riskLevel = "WARNING",
                     targetPackage = pkg
                 )
             }
@@ -354,6 +476,86 @@ class SedsAccessibilityService : AccessibilityService() {
                 )
             }
         }
+    }
+
+    private fun isCallLikeActive(): Boolean {
+        val now = System.currentTimeMillis()
+        val cooldown = now < callCooldownUntilMs
+        val voipLike = (now - lastVoipActivityMs) <= VOIP_ACTIVITY_WINDOW_MS
+        return PhoneStateReceiver.isOnCall || cooldown || voipLike
+    }
+
+    private fun isVoipCallScreen(event: AccessibilityEvent, pkg: String): Boolean {
+        if (!VOIP_PACKAGES.any { pkg.contains(it) }) return false
+        val className = event.className?.toString()?.lowercase() ?: ""
+        val text = event.text?.joinToString(" ")?.lowercase() ?: ""
+        val hints = listOf(
+            "call", "voice", "video", "meeting", "meet",
+            "통화", "음성통화", "영상통화", "전화", "미팅"
+        )
+        return hints.any { className.contains(it) || text.contains(it) }
+    }
+
+    private fun checkHarmfulBehaviorBlock(pkg: String, event: AccessibilityEvent): Boolean {
+        if (!isCallLikeActive()) return false
+
+        val className = event.className?.toString()?.lowercase() ?: ""
+        val text = event.text?.joinToString(" ")?.lowercase() ?: ""
+
+        val blockType: String
+        val reason: String
+
+        when {
+            REMOTE_CONTROL_PACKAGES.any { pkg.contains(it) } -> {
+                blockType = "REMOTE_CONTROL_BLOCK"
+                reason = "통화 중 원격제어앱 차단"
+            }
+            CAMERA_PACKAGES.any { pkg.contains(it) } -> {
+                blockType = "CAMERA_BLOCK"
+                reason = "통화 중 카메라 실행 차단"
+            }
+            SETTINGS_PACKAGES.any { pkg.contains(it) } -> {
+                blockType = "SETTINGS_BLOCK"
+                reason = "통화 중 보안 설정 변경 차단"
+            }
+            MIRRORING_PACKAGES.any { pkg.contains(it) } || text.contains("화면 공유") || text.contains("screen share") -> {
+                blockType = "MIRRORING_BLOCK"
+                reason = "통화 중 화면공유/미러링 차단"
+            }
+            IN_APP_BROWSER_PACKAGES.any { pkg.contains(it) } && (className.contains("webview") || text.contains("http")) -> {
+                blockType = "INAPP_BROWSER_BLOCK"
+                reason = "통화 중 인앱브라우저 링크 차단"
+            }
+            else -> return false
+        }
+
+        Log.e(TAG, "🚫 유해행위 차단: type=$blockType pkg=$pkg reason=$reason")
+        blockLinkOrInstall(
+            blockType = blockType,
+            reason = reason,
+            score = maxOf(RiskScoreEngine.getCurrentScore(), 110),
+            riskLevel = "DANGER",
+            targetPackage = pkg
+        )
+        return true
+    }
+
+    private suspend fun refreshDynamicPackagePolicy() {
+        val policy = ServerApiClient.fetchDynamicPackagePolicy() ?: return
+        if (policy.bankPackages.isNotEmpty()) BANK_PACKAGES.addAll(policy.bankPackages)
+        if (policy.browserPackages.isNotEmpty()) BROWSER_PACKAGES.addAll(policy.browserPackages)
+        if (policy.installerPackages.isNotEmpty()) INSTALLER_PACKAGES.addAll(policy.installerPackages)
+        if (policy.inAppBrowserPackages.isNotEmpty()) IN_APP_BROWSER_PACKAGES.addAll(policy.inAppBrowserPackages)
+        if (policy.remoteControlPackages.isNotEmpty()) REMOTE_CONTROL_PACKAGES.addAll(policy.remoteControlPackages)
+        if (policy.cameraPackages.isNotEmpty()) CAMERA_PACKAGES.addAll(policy.cameraPackages)
+        if (policy.settingsPackages.isNotEmpty()) SETTINGS_PACKAGES.addAll(policy.settingsPackages)
+        if (policy.mirroringPackages.isNotEmpty()) MIRRORING_PACKAGES.addAll(policy.mirroringPackages)
+        if (policy.voipPackages.isNotEmpty()) VOIP_PACKAGES.addAll(policy.voipPackages)
+
+        Log.i(
+            TAG,
+            "동적 패키지 정책 반영 완료: bank=${BANK_PACKAGES.size}, browser=${BROWSER_PACKAGES.size}, remote=${REMOTE_CONTROL_PACKAGES.size}, voip=${VOIP_PACKAGES.size}"
+        )
     }
 
     /**

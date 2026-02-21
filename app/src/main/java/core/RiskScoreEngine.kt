@@ -24,7 +24,8 @@ object RiskScoreEngine {
     private var isOnCall = false
     private var isInBankApp = false
     private var isInTransferScreen = false
-    private var voiceAdditionalScore = 0  // ← 음성 AI 점수
+    private var voiceAdditionalScore = 0  // ← 음성 AI 점수 (로컬 키워드 기반)
+    private var serverBertScore = 0       // ← 서버 BERT AI 점수 (v2 API)
 
     fun setCallState(onCall: Boolean) {
         isOnCall = onCall
@@ -62,6 +63,35 @@ object RiskScoreEngine {
     }
 
     /**
+     * 🤖 서버 BERT AI 결과 반영 (ServerApiClient에서 호출)
+     *
+     * v2 API의 phishing_probability를 위험 점수로 변환
+     *
+     * @param phishingProbability 서버 응답의 피싱 확률 (0.0 ~ 1.0)
+     *   - 0.9 이상 → +70 (즉시 S3 진입 가능)
+     *   - 0.7 이상 → +50
+     *   - 0.5 이상 → +30
+     *   - 0.3 이상 → +15
+     *   - 0.3 미만 → 0
+     */
+    fun updateFromServer(phishingProbability: Float) {
+        val clamped = phishingProbability.coerceIn(0f, 1f)
+        val newScore = when {
+            clamped >= 0.9f -> 70
+            clamped >= 0.7f -> 50
+            clamped >= 0.5f -> 30
+            clamped >= 0.3f -> 15
+            else -> 0
+        }
+        val oldScore = serverBertScore
+        serverBertScore = newScore
+        if (oldScore != serverBertScore) {
+            recalculate()
+            Log.i(TAG, "🤖 서버BERT: probability=${"%.4f".format(clamped)} → +$serverBertScore")
+        }
+    }
+
+    /**
      * 위험도 재계산
      *
      * 핵심 원칙:
@@ -85,6 +115,9 @@ object RiskScoreEngine {
         // 🎙️ 음성 AI 점수 추가
         currentScore += voiceAdditionalScore
 
+        // 🤖 서버 BERT AI 점수 추가
+        currentScore += serverBertScore
+
         val state = getCurrentState()
 
         Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -94,6 +127,7 @@ object RiskScoreEngine {
         Log.w(TAG, "🏦 은행앱: $isInBankApp")
         Log.w(TAG, "💰 이체화면: $isInTransferScreen")
         Log.w(TAG, "🎙️ 음성AI: +$voiceAdditionalScore")
+        Log.w(TAG, "🤖 서버BERT: +$serverBertScore")
         Log.w(TAG, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     }
 
@@ -114,6 +148,7 @@ object RiskScoreEngine {
         isInBankApp = false
         isInTransferScreen = false
         voiceAdditionalScore = 0  // ← 음성 점수도 리셋
+        serverBertScore = 0       // ← 서버 BERT 점수 리셋
         Log.i(TAG, "🔄 위험도 엔진 리셋")
     }
 
@@ -134,6 +169,7 @@ object RiskScoreEngine {
         if (isInTransferScreen) breakdown.add("이체화면(+50)")
         if (isOnCall && isInBankApp && isInTransferScreen) breakdown.add("위험조합(+50)")
         if (voiceAdditionalScore > 0) breakdown.add("음성AI(+$voiceAdditionalScore)")
+        if (serverBertScore > 0) breakdown.add("서버BERT(+$serverBertScore)")
 
         return breakdown.joinToString(" + ")
     }

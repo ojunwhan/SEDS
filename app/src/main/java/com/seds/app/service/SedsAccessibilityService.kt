@@ -12,9 +12,18 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import com.seds.app.InterlockActivity
+import com.seds.app.core.AudioRecorder
 import com.seds.app.core.PhoneStateReceiver
 import com.seds.app.core.RiskScoreEngine
+import com.seds.app.core.ServerApiClient
 import com.seds.app.core.VoiceAnalyzer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.File
+
 class SedsAccessibilityService : AccessibilityService() {
 
     companion object {
@@ -72,6 +81,10 @@ class SedsAccessibilityService : AccessibilityService() {
     private var currentBankPackage: String? = null
     private var telephonyCallback: Any? = null
 
+    // ──── 서버 연동 (v2 API + AudioRecorder) ────
+    private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var audioRecorder: AudioRecorder? = null
+
     // ──────────────────────────────────────────────
     // AI 분석 콜백 (VoiceAnalyzer → RiskScoreEngine 연결)
     // ──────────────────────────────────────────────
@@ -120,6 +133,17 @@ class SedsAccessibilityService : AccessibilityService() {
         serviceInfo = info
 
         registerPhoneStateCallback()
+        initAudioRecorder()
+
+        // 서버 v2 API health check (비동기)
+        serverScope.launch {
+            val health = ServerApiClient.healthCheck()
+            if (health.success) {
+                Log.i(TAG, "🌐 BERT v2 서버 연결 성공: ${ServerApiClient.BASE_URL}")
+            } else {
+                Log.w(TAG, "⚠️ BERT v2 서버 연결 실패: ${health.errorMessage} → 로컬 분석만 동작")
+            }
+        }
 
         Log.i(TAG, "🚀 SEDS v2.1 - AI Server + Decision Interlock + Link Guard Active ✅")
         Toast.makeText(this, "SEDS 의사결정 인터락 활성화 (AI 서버 + 링크 차단)", Toast.LENGTH_LONG).show()
@@ -164,13 +188,15 @@ class SedsAccessibilityService : AccessibilityService() {
                 PhoneStateReceiver.isOnCall = true
                 RiskScoreEngine.setCallState(true)
                 VoiceAnalyzer.startAnalysis(this, analysisCallback)
-                Log.w(TAG, "📞 통화 시작! + 🤖 AI 분석 시작 (서버 연동)")
+                audioRecorder?.startRecording()
+                Log.w(TAG, "📞 통화 시작! + 🤖 AI 분석 시작 (서버 연동) + 🎙️ 음성 녹음 시작")
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 PhoneStateReceiver.isOnCall = false
                 RiskScoreEngine.setCallState(false)
                 VoiceAnalyzer.stopAnalysis()
-                Log.i(TAG, "📞 통화 종료 + 🤖 AI 분석 종료")
+                stopAudioRecorder()
+                Log.i(TAG, "📞 통화 종료 + 🤖 AI 분석 종료 + 🎙️ 음성 녹음 중지")
             }
             TelephonyManager.CALL_STATE_RINGING -> {
                 Log.i(TAG, "📞 벨 울림")
@@ -520,6 +546,120 @@ class SedsAccessibilityService : AccessibilityService() {
         Log.i(TAG, "💬 토스트: $message")
     }
 
+    // ══════════════════════════════════════════════
+    //  🎙️ AudioRecorder + ServerApiClient 서버 연동
+    // ══════════════════════════════════════════════
+
+    /** AudioRecorder 초기화 (10초 청크 → 서버 BERT 분석) */
+    private fun initAudioRecorder() {
+        audioRecorder = AudioRecorder(this).apply {
+            onChunkReadyListener = object : AudioRecorder.OnChunkReadyListener {
+                override fun onChunkReady(chunkFile: File, chunkIndex: Int) {
+                    onAudioChunkReady(chunkFile, chunkIndex)
+                }
+            }
+            onRecordingErrorListener = object : AudioRecorder.OnRecordingErrorListener {
+                override fun onError(errorMessage: String) {
+                    Log.e(TAG, "🎙️ 녹음 오류: $errorMessage")
+                }
+            }
+        }
+        Log.i(TAG, "🎙️ AudioRecorder 초기화 완료")
+    }
+
+    /** AudioRecorder 중지 및 정리 */
+    private fun stopAudioRecorder() {
+        audioRecorder?.let { recorder ->
+            if (recorder.isRecording) {
+                recorder.stopRecording()
+            }
+            recorder.cleanup()
+        }
+    }
+
+    /**
+     * 10초 청크 완성 → 서버 v2 API로 BERT 분석 요청
+     * 결과의 phishing_probability → RiskScoreEngine.updateFromServer()
+     */
+    private fun onAudioChunkReady(chunkFile: File, chunkIndex: Int) {
+        Log.d(TAG, "🎙️ 청크 $chunkIndex 서버 전송: ${chunkFile.name}")
+
+        serverScope.launch {
+            try {
+                val result = ServerApiClient.analyzeVoice(chunkFile)
+
+                if (result.success && result.data != null) {
+                    val phishingProb = extractPhishingProbability(result.data)
+
+                    if (phishingProb != null) {
+                        RiskScoreEngine.updateFromServer(phishingProb)
+
+                        val score = RiskScoreEngine.getCurrentScore()
+                        val state = RiskScoreEngine.getCurrentState()
+
+                        Log.i(TAG, "🤖 청크 $chunkIndex BERT 분석: " +
+                            "phishing=${"%.4f".format(phishingProb)} → " +
+                            "점수=$score ($state)")
+
+                        // S3 위험 감지 시 즉시 차단
+                        if (state == RiskScoreEngine.RiskState.S3_CRITICAL &&
+                            PhoneStateReceiver.isOnCall) {
+                            Log.e(TAG, "🚨 BERT 피싱 감지! 위험도 S3 → 인터락 발동")
+                            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                blockNow(
+                                    reason = "AI 서버 피싱 감지 (확률: ${"%.1f".format(phishingProb * 100)}%)",
+                                    score = score
+                                )
+                            }
+                        }
+                    } else {
+                        Log.w(TAG, "🤖 청크 $chunkIndex: phishing_probability 없음")
+                    }
+                } else {
+                    Log.w(TAG, "🤖 청크 $chunkIndex 서버 응답 실패: ${result.errorMessage}")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "🤖 청크 $chunkIndex 처리 오류: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * 서버 v2 API 응답 JSON에서 phishing_probability 추출
+     *
+     * 응답 구조:
+     * {
+     *   "classification": { "phishing_probability": 0.9991, ... },
+     *   "risk": { "risk_level": "S3_CRITICAL", ... }
+     * }
+     */
+    private fun extractPhishingProbability(data: org.json.JSONObject): Float? {
+        return try {
+            // v2 응답: classification.phishing_probability
+            if (data.has("classification")) {
+                val cls = data.getJSONObject("classification")
+                if (cls.has("phishing_probability")) {
+                    return cls.getDouble("phishing_probability").toFloat()
+                }
+            }
+            // 대체: result.phishing_probability
+            if (data.has("result")) {
+                val res = data.getJSONObject("result")
+                if (res.has("phishing_probability")) {
+                    return res.getDouble("phishing_probability").toFloat()
+                }
+            }
+            // 대체: 최상위
+            if (data.has("phishing_probability")) {
+                return data.getDouble("phishing_probability").toFloat()
+            }
+            null
+        } catch (e: Exception) {
+            Log.e(TAG, "phishing_probability 파싱 오류: ${e.message}")
+            null
+        }
+    }
+
     override fun onInterrupt() {
         Log.w(TAG, "⚠️ Service interrupted")
     }
@@ -530,6 +670,9 @@ class SedsAccessibilityService : AccessibilityService() {
             tm.unregisterTelephonyCallback(telephonyCallback as TelephonyCallback)
         }
         VoiceAnalyzer.stopAnalysis()
+        stopAudioRecorder()
+        audioRecorder = null
+        serverScope.cancel()
         RiskScoreEngine.reset()
         super.onDestroy()
         Log.w(TAG, "🧨 SEDS destroyed")

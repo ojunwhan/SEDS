@@ -34,7 +34,7 @@ object VoiceAnalyzer {
     //  서버 설정
     // ══════════════════════════════════════════════
 
-    private const val SERVER_URL = "http://192.168.0.31:5000"
+    private val SERVER_URL: String get() = ServerApiClient.BASE_URL
     private const val CONNECT_TIMEOUT_MS = 3000
     private const val READ_TIMEOUT_MS = 5000
     private const val DEBOUNCE_MS = 500L
